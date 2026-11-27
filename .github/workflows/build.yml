@@ -1,0 +1,119 @@
+name: Build & Release (Windows)
+
+# Every push to main/master builds the app and publishes a GitHub Release automatically.
+# Pushing a tag such as v2.0.0 releases under exactly that tag instead.
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Work out the version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            VERSION="${TAG#v}"
+          else
+            BASE="$(tr -d '\r\n ' < VERSION)"
+            VERSION="${BASE}.${GITHUB_RUN_NUMBER}"
+            TAG="v${VERSION}"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Building $VERSION ($TAG)"
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.7.3'
+          host: windows
+          target: desktop
+          arch: win64_msvc2019_64
+          cache: true
+
+      - name: Configure
+        shell: pwsh
+        run: >
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
+          -DAPP_VERSION=${{ steps.ver.outputs.version }}
+          -DBUILD_CLI=ON
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Smoke test (drives and user folder are listed)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath build\Release\FileServerCli.exe -ArgumentList '--port','18080','--no-recycle' -PassThru -WindowStyle Hidden
+          Start-Sleep -Seconds 3
+          try {
+            $h = @{ 'X-FS' = '1' }
+            $roots = Invoke-RestMethod -Uri 'http://127.0.0.1:18080/api/list?path=/' -Headers $h
+            $roots | Format-Table name, kind, realPath
+            if (-not ($roots | Where-Object { $_.kind -eq 'user' })) { throw 'user folder missing' }
+            if (-not ($roots | Where-Object { $_.kind -eq 'fixed' })) { throw 'no drives listed' }
+            $first = ($roots | Where-Object { $_.kind -eq 'fixed' })[0]
+            $list = Invoke-RestMethod -Uri ('http://127.0.0.1:18080/api/list?path=' + [uri]::EscapeDataString($first.path)) -Headers $h
+            Write-Host "Listed $($list.Count) entries in $($first.name)"
+          } finally { Stop-Process -Id $p.Id -Force }
+
+      - name: Collect runtime DLLs (windeployqt)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist\FileServer | Out-Null
+          Copy-Item build\Release\FileServer.exe dist\FileServer\
+          windeployqt --release --no-translations --no-opengl-sw --compiler-runtime dist\FileServer\FileServer.exe
+          Copy-Item README.md dist\FileServer\ -ErrorAction SilentlyContinue
+          Get-ChildItem dist\FileServer | Select-Object -First 50 Name
+
+      - name: Portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist\FileServer\* -DestinationPath "dist\FileServer-Windows-${{ steps.ver.outputs.version }}-portable.zip" -Force
+
+      - name: Installer (Inno Setup)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; }
+          if (-not (Test-Path $iscc)) { $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" "/DSourceDir=$PWD\dist\FileServer" installer\FileServer.iss
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FileServer-Windows-${{ steps.ver.outputs.version }}
+          path: |
+            dist/*.zip
+            dist/*.exe
+
+      - name: Publish GitHub Release
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: File Server for Windows ${{ steps.ver.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            dist/*.zip
+            dist/*.exe

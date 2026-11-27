@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="app.png">app.png</file>
+        <file alias="web/index.html">../web/index.html</file>
+    </qresource>
+</RCC>
